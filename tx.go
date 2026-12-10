@@ -23,24 +23,21 @@
 package kcp
 
 import (
-	"github.com/pkg/errors"
 	"golang.org/x/net/ipv4"
 )
 
-// defaultTx is the default transmission function for UDP sessions.
-func (s *UDPSession) defaultTx(txqueue []ipv4.Message) {
-	nbytes := 0
-	npkts := 0
-	for k := range txqueue {
-		n, err := s.conn.WriteTo(txqueue[k].Buffers[0], txqueue[k].Addr)
-		if err != nil {
-			s.notifyWriteError(errors.WithStack(err))
-			break
-		}
-
-		nbytes += n
-		npkts++
+// tx selects the session's send path. Batch I/O takes precedence; otherwise
+// WriteMsgUDP preserves source-address control messages when present, and
+// WriteTo handles connections without them. An error in a selected path is
+// reported by that path rather than retrying the queue through another path.
+func (s *UDPSession) tx(txqueue []ipv4.Message) {
+	if s.txBatch(txqueue) {
+		return
 	}
-	DefaultSnmp.addOutPkts(npkts)
-	DefaultSnmp.addOutBytes(nbytes)
+
+	if s.txGenericUDP(txqueue) {
+		return
+	}
+
+	s.txGeneric(txqueue)
 }

@@ -25,7 +25,7 @@
 package kcp
 
 import (
-	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -62,29 +62,45 @@ func TestSNMP(t *testing.T) {
 	}
 }
 
-func TestPacketPusherPinsFirstPeer(t *testing.T) {
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
-	sess, err := NewConn3(1, nil, nil, 0, 0, &pushConn{UDPConn: udp})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
+func TestNewSnmpCurrEstabIsolation(t *testing.T) {
+	baseCurr := atomic.LoadUint64(&DefaultSnmp.CurrEstab)
+	baseMax := atomic.LoadUint64(&DefaultSnmp.MaxConn)
 
-	first := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
-	other := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2}
-	pkt := make([]byte, IKCP_OVERHEAD)
-	before := atomic.LoadUint64(&DefaultSnmp.InErrs)
-	sess.pushedPacket(pkt, first, nil)
-	sess.pushedPacket(pkt, first, nil)
-	if got := atomic.LoadUint64(&DefaultSnmp.InErrs) - before; got != 0 {
-		t.Fatalf("packets from the first peer counted %d errors", got)
+	snmp := newSnmp()
+	const workers = 8
+	const perWorker = 16
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				snmp.increaseCurrEstab()
+			}
+		}()
 	}
-	sess.pushedPacket(pkt, other, nil)
-	if got := atomic.LoadUint64(&DefaultSnmp.InErrs) - before; got != 1 {
-		t.Fatalf("a packet from another peer counted %d errors, want 1", got)
+	wg.Wait()
+
+	want := uint64(workers * perWorker)
+	if got := atomic.LoadUint64(&snmp.CurrEstab); got != want {
+		t.Fatalf("snmp.CurrEstab = %d, want %d", got, want)
+	}
+	if got := atomic.LoadUint64(&snmp.MaxConn); got != want {
+		t.Fatalf("snmp.MaxConn = %d, want %d", got, want)
+	}
+	if got := atomic.LoadUint64(&DefaultSnmp.CurrEstab); got != baseCurr {
+		t.Fatalf("DefaultSnmp.CurrEstab mutated: %d -> %d", baseCurr, got)
+	}
+	if got := atomic.LoadUint64(&DefaultSnmp.MaxConn); got != baseMax {
+		t.Fatalf("DefaultSnmp.MaxConn mutated: %d -> %d", baseMax, got)
+	}
+
+	snmp.decreaseCurrEstab()
+	if got := atomic.LoadUint64(&snmp.CurrEstab); got != want-1 {
+		t.Fatalf("snmp.CurrEstab after decrease = %d, want %d", got, want-1)
+	}
+	if got := atomic.LoadUint64(&snmp.MaxConn); got != want {
+		t.Fatalf("snmp.MaxConn dropped after decrease: %d, want %d", got, want)
 	}
 }

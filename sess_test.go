@@ -28,6 +28,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha1"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log/slog"
@@ -35,18 +36,176 @@ import (
 	mrand "math/rand"
 	"net"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-	"weak"
 
 	"github.com/juju/ratelimit"
 	"github.com/pion/transport/v5/deadline"
 	"github.com/pkg/errors"
+	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/0magnet/kcp-go/v5/internal/cmsg"
+	libnetip "github.com/xtaci/xlib-go/net/netip"
 	"golang.org/x/crypto/pbkdf2"
 )
+
+type sliceAddr []byte
+
+func (a sliceAddr) Network() string { return "test" }
+func (a sliceAddr) String() string  { return string(a) }
+
+func TestIsSameAddrUncomparable(t *testing.T) {
+	a := sliceAddr("peer")
+	if !isSameAddr(a, sliceAddr("peer")) {
+		t.Fatal("equal custom addresses did not match")
+	}
+	if isSameAddr(a, sliceAddr("other")) {
+		t.Fatal("different custom addresses matched")
+	}
+}
+
+func TestNewConnRejectsNilUDPAddr(t *testing.T) {
+	var addr *net.UDPAddr
+	for _, tt := range []struct {
+		name string
+		new  func(net.Addr) (*UDPSession, error)
+	}{
+		{"NewConn2", func(a net.Addr) (*UDPSession, error) { return NewConn2(a, nil, 0, 0, nil) }},
+		{"NewConn3", func(a net.Addr) (*UDPSession, error) { return NewConn3(1, a, nil, 0, 0, nil) }},
+		{"NewConn4", func(a net.Addr) (*UDPSession, error) { return NewConn4(1, a, nil, 0, 0, false, nil) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, a := range []net.Addr{nil, addr} {
+				if sess, err := tt.new(a); err == nil || sess != nil {
+					t.Fatalf("address %v: got session %v, error %v", a, sess, err)
+				}
+			}
+		})
+	}
+}
+
+// TestWildcardListenerReplySource checks destination tracking and replies for both IP families.
+func TestWildcardListenerReplySource(t *testing.T) {
+	if !cmsg.SupportsControlMessage {
+		t.Skip("destination control messages are not supported on this platform")
+	}
+
+	for _, tt := range []struct {
+		name    string
+		network string
+		bindIP  net.IP
+		peerIP  net.IP
+	}{
+		{name: "IPv4", network: "udp4", bindIP: net.IPv4zero, peerIP: net.IPv4(127, 0, 0, 1)},
+		{name: "IPv6", network: "udp6", bindIP: net.IPv6unspecified, peerIP: net.IPv6loopback},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			socket, err := net.ListenUDP(tt.network, &net.UDPAddr{IP: tt.bindIP})
+			if err != nil {
+				if tt.network == "udp6" {
+					t.Skipf("IPv6 unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			defer socket.Close()
+
+			listener, err := ServeConn(nil, 0, 0, socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			if err := listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			destination := &net.UDPAddr{IP: tt.peerIP, Port: socket.LocalAddr().(*net.UDPAddr).Port}
+			client, err := DialWithOptions(destination.String(), nil, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Write([]byte("request")); err != nil {
+				t.Fatal(err)
+			}
+
+			server, err := listener.AcceptKCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			local, ok := server.LocalAddr().(*net.UDPAddr)
+			if !ok || !local.IP.Equal(tt.peerIP) || local.Port != destination.Port {
+				t.Fatalf("server local address = %v, want %v", server.LocalAddr(), destination)
+			}
+			if err := server.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			request := make([]byte, len("request"))
+			if _, err := io.ReadFull(server, request); err != nil {
+				t.Fatal(err)
+			}
+			if string(request) != "request" {
+				t.Fatalf("request = %q", request)
+			}
+			if _, err := server.Write([]byte("reply")); err != nil {
+				t.Fatal(err)
+			}
+			reply := make([]byte, len("reply"))
+			if _, err := io.ReadFull(client, reply); err != nil {
+				t.Fatalf("receive reply from destination address: %v", err)
+			}
+			if string(reply) != "reply" {
+				t.Fatalf("reply = %q", reply)
+			}
+		})
+	}
+}
+
+// TestWildcardSessionKeys verifies that a peer's sessions remain distinct across destinations.
+func TestWildcardSessionKeys(t *testing.T) {
+	manager := newConnManagerUnspecified()
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	first := libnetip.AddrInterfaceFrom(libnetip.AddrFrom4([4]byte{192, 0, 2, 2}), 1)
+	otherIP := libnetip.AddrInterfaceFrom(libnetip.AddrFrom4([4]byte{192, 0, 2, 3}), 1)
+	otherInterface := libnetip.AddrInterfaceFrom(libnetip.AddrFrom4([4]byte{192, 0, 2, 2}), 2)
+	firstSession, secondSession, thirdSession := &UDPSession{}, &UDPSession{}, &UDPSession{}
+
+	for _, tc := range []struct {
+		local libnetip.AddrInterface
+		sess  *UDPSession
+	}{
+		{first, firstSession},
+		{otherIP, secondSession},
+		{otherInterface, thirdSession},
+	} {
+		manager.Compute(tc.local, remote, func(_ *UDPSession, loaded bool) (*UDPSession, xsync.ComputeOp) {
+			if loaded {
+				t.Error("different local destination reused a session")
+			}
+			return tc.sess, xsync.UpdateOp
+		})
+	}
+	got, loaded := manager.Compute(first, remote, func(old *UDPSession, loaded bool) (*UDPSession, xsync.ComputeOp) {
+		if !loaded || old != firstSession {
+			t.Errorf("same destination returned session %p, loaded %v", old, loaded)
+		}
+		return old, xsync.CancelOp
+	})
+	if !loaded || got != firstSession || manager.Size() != 3 {
+		t.Fatalf("first session = %p, loaded = %v, total = %d", got, loaded, manager.Size())
+	}
+	if got, ok := manager.Load(otherIP, remote); !ok || got != secondSession {
+		t.Fatalf("Load(otherIP) = (%p, %v), want (%p, true)", got, ok, secondSession)
+	}
+	unregistered := libnetip.AddrInterfaceFrom(libnetip.AddrFrom4([4]byte{192, 0, 2, 4}), 1)
+	if got, ok := manager.Load(unregistered, remote); ok || got != nil {
+		t.Fatalf("Load(unregistered) = (%p, %v), want (nil, false)", got, ok)
+	}
+}
 
 var (
 	baseport = uint32(10000)
@@ -293,8 +452,9 @@ func TestTimeout(t *testing.T) {
 func TestEmptyWriteDoesNotFlush(t *testing.T) {
 	var outputs atomic.Int64
 	s := new(UDPSession)
-	s.die = make(chan struct{})
-	s.chSocketWriteError = make(chan struct{})
+	s.shutdown = make(chan struct{})
+	s.writeErrorCh = make(chan struct{})
+	s.writeDeadline = deadline.New()
 	s.kcp = NewKCP(1, func([]byte, int) { outputs.Add(1) })
 	// A queued segment that any flush would send.
 	s.kcp.Send([]byte("x"))
@@ -307,7 +467,7 @@ func TestEmptyWriteDoesNotFlush(t *testing.T) {
 	if got := outputs.Load(); got != before {
 		t.Fatalf("Write(nil) flushed %d times", got-before)
 	}
-	close(s.die)
+	close(s.shutdown)
 	if _, err := s.Write(nil); err == nil {
 		t.Fatal("Write(nil) on a closed session returned no error")
 	}
@@ -331,7 +491,7 @@ func TestWriteWithDeadlineDoesNotAllocate(t *testing.T) {
 	}
 	cli.SetWriteDeadline(time.Time{})
 	without := testing.AllocsPerRun(100, write)
-	cli.SetWriteDeadline(time.Now().Add(time.Minute))
+	cli.SetWriteDeadline(time.Now().Add(time.Hour))
 	with := testing.AllocsPerRun(100, write)
 	if with > without {
 		t.Fatalf("Write made %v allocations with a deadline and %v without", with, without)
@@ -537,61 +697,63 @@ func TestWriteDeadlineExpiresWhileWaitingForWriteGate(t *testing.T) {
 	}
 }
 
-func waitForDeadlineCollection(t *testing.T, deadlines ...weak.Pointer[deadline.Deadline]) {
-	t.Helper()
-
-	timeout := time.NewTimer(5 * time.Second)
-	defer timeout.Stop()
-	retry := time.NewTicker(10 * time.Millisecond)
-	defer retry.Stop()
-
-	for {
-		runtime.GC()
-
-		collected := true
-		for _, d := range deadlines {
-			if d.Value() != nil {
-				collected = false
-				break
-			}
-		}
-		if collected {
-			return
-		}
-
-		select {
-		case <-timeout.C:
-			t.Fatal("deadline objects remained reachable after GC")
-		case <-retry.C:
-		}
-	}
-}
-
 func TestCloseStopsSessionDeadlineTimers(t *testing.T) {
 	s, err := DialWithOptions("127.0.0.1:9", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	if err := s.SetReadDeadline(time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	rd := weak.Make(s.readDeadline)
 	if err := s.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	wd := weak.Make(s.writeDeadline)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s = nil
-
-	waitForDeadlineCollection(t, rd, wd)
-
-	if rd.Value() != nil {
-		t.Fatal("read deadline reachable after object unreachable")
+	if got, ok := s.readDeadline.Deadline(); ok {
+		t.Fatalf("read deadline after Close = %v, want none", got)
 	}
-	if wd.Value() != nil {
-		t.Fatal("write deadline reachable after object unreachable")
+	if got, ok := s.writeDeadline.Deadline(); ok {
+		t.Fatalf("write deadline after Close = %v, want none", got)
+	}
+}
+
+func TestCloseStopsAcceptedSessionDeadlineTimers(t *testing.T) {
+	l, err := ListenWithOptions("127.0.0.1:0", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := DialWithOptions(l.Addr().String(), nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	s, err := l.AcceptKCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.readDeadline.Deadline(); ok {
+		t.Fatalf("read deadline after Close = %v, want none", got)
+	}
+	if got, ok := s.writeDeadline.Deadline(); ok {
+		t.Fatalf("write deadline after Close = %v, want none", got)
 	}
 }
 
@@ -600,31 +762,27 @@ func TestCloseStopsListenerDeadlineTimer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer l.Close()
 	if err := l.SetReadDeadline(time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	deadline := weak.Make(l.acceptDeadline)
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	l = nil
-
-	waitForDeadlineCollection(t, deadline)
-
-	if deadline.Value() != nil {
-		t.Fatal("accept deadline reachable after object unreachable")
+	if got, ok := l.acceptDeadline.Deadline(); ok {
+		t.Fatalf("accept deadline after Close = %v, want none", got)
 	}
 }
 
 func newRateLimitTestSession(bucket *ratelimit.Bucket) *UDPSession {
 	s := &UDPSession{
-		readDeadline:       deadline.New(),
-		writeDeadline:      deadline.New(),
-		die:                make(chan struct{}),
-		writeGate:          make(chan struct{}, 1),
-		chWriteEvent:       make(chan struct{}, 1),
-		chSocketWriteError: make(chan struct{}),
-		kcp:                NewKCP(1, func([]byte, int) {}),
+		readDeadline:  deadline.New(),
+		writeDeadline: deadline.New(),
+		shutdown:      make(chan struct{}),
+		writeGate:     make(chan struct{}, 1),
+		writeEvent:    make(chan struct{}, 1),
+		writeErrorCh:  make(chan struct{}),
+		kcp:           NewKCP(1, func([]byte, int) {}),
 	}
 	s.writeGate <- struct{}{}
 	s.SetBucket(bucket)
@@ -645,7 +803,9 @@ func TestCFBSendRecv(t *testing.T) {
 	defer cli.Close()
 	cli.SetWriteDelay(true)
 
-	randomEchoTest(t, cli, 100*1024*1024)
+	if err := randomEchoTest(t, cli, 100*1024*1024); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSalsa20SendRecv(t *testing.T) {
@@ -662,7 +822,9 @@ func TestSalsa20SendRecv(t *testing.T) {
 	defer cli.Close()
 	cli.SetWriteDelay(true)
 
-	randomEchoTest(t, cli, 100*1024*1024)
+	if err := randomEchoTest(t, cli, 100*1024*1024); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAEADSendRecv(t *testing.T) {
@@ -679,7 +841,9 @@ func TestAEADSendRecv(t *testing.T) {
 	defer cli.Close()
 	cli.SetWriteDelay(true)
 
-	randomEchoTest(t, cli, 100*1024*1024)
+	if err := randomEchoTest(t, cli, 100*1024*1024); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPlainTextSendRecv(t *testing.T) {
@@ -694,7 +858,9 @@ func TestPlainTextSendRecv(t *testing.T) {
 	defer cli.Close()
 	cli.SetWriteDelay(true)
 
-	randomEchoTest(t, cli, 100*1024*1024)
+	if err := randomEchoTest(t, cli, 100*1024*1024); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func Test1GBEcho(t *testing.T) {
@@ -712,7 +878,9 @@ func Test1GBEcho(t *testing.T) {
 	}
 	defer cli.Close()
 	cli.SetWriteDelay(true)
-	randomEchoTest(t, cli, 1*1024*1024*1024)
+	if err := randomEchoTest(t, cli, 1*1024*1024*1024); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func Test6GBEcho(t *testing.T) {
@@ -730,10 +898,34 @@ func Test6GBEcho(t *testing.T) {
 	}
 	defer cli.Close()
 	cli.SetWriteDelay(true)
-	randomEchoTest(t, cli, 6*1024*1024*1024)
+	if err := randomEchoTest(t, cli, 6*1024*1024*1024); err != nil {
+		t.Fatal(err)
+	}
 }
 
-func randomEchoTest(t *testing.T, cli *UDPSession, N int64) {
+func runEchoWorkers(cli io.Closer, write, read func() error) error {
+	results := make(chan error, 2)
+	go func() { results <- write() }()
+	go func() { results <- read() }()
+
+	first := <-results
+	if first != nil {
+		if err := cli.Close(); err != nil {
+			<-results
+			return fmt.Errorf("%w; close session: %v", first, err)
+		}
+		<-results
+		return first
+	}
+	second := <-results
+	if second != nil {
+		return second
+	}
+	return nil
+}
+
+func randomEchoTest(t *testing.T, cli io.ReadWriteCloser, N int64) error {
+	t.Helper()
 	seed := time.Now().UnixNano()
 	writerSrc := mrand.NewSource(seed)
 	readerSrc := mrand.NewSource(seed)
@@ -741,8 +933,7 @@ func randomEchoTest(t *testing.T, cli *UDPSession, N int64) {
 	bytesSent := int64(0)
 	bytesReceived := int64(0)
 
-	// Writer goroutine
-	go func() {
+	write := func() error {
 		r := mrand.New(writerSrc)
 		lenRand := mrand.New(mrand.NewSource(seed + 1))
 		lastPrint := int64(0)
@@ -754,14 +945,15 @@ func randomEchoTest(t *testing.T, cli *UDPSession, N int64) {
 			}
 			payload := sndbuf[:length]
 			if _, err := r.Read(payload); err != nil {
-				t.Errorf("Random fill error: %v", err)
-				return
+				return fmt.Errorf("random fill: %w", err)
 			}
 
 			n, err := cli.Write(payload)
 			if err != nil {
-				t.Errorf("Write error: %v", err)
-				return
+				return fmt.Errorf("write: %w", err)
+			}
+			if n != len(payload) {
+				return fmt.Errorf("write: %w: got %d of %d bytes", io.ErrShortWrite, n, len(payload))
 			}
 			bytesSent += int64(n)
 			if bytesSent-lastPrint >= 1<<28 { // print every 256MB
@@ -769,42 +961,52 @@ func randomEchoTest(t *testing.T, cli *UDPSession, N int64) {
 				t.Logf("Sent %d%% (%d/%d bytes)", int(bytesSent*100/N), bytesSent, N)
 			}
 		}
-	}()
-
-	// Reader goroutine
-	r := mrand.New(readerSrc)
-	lenRand := mrand.New(mrand.NewSource(seed + 2))
-	lastPrint := int64(0)
-	rcvbuf := make([]byte, 1<<20)
-	expbuf := make([]byte, 1<<20)
-	for bytesReceived < N {
-		length := lenRand.Intn(1<<20) + 1 // Random length between 1 and 1MB
-		if bytesReceived+int64(length) > N {
-			length = int(N - bytesReceived)
-		}
-		buf := rcvbuf[:length]
-		n, err := cli.Read(buf)
-		if err != nil && err != io.EOF {
-			t.Fatalf("Read error: %v", err)
-		}
-		expected := expbuf[:n]
-		if _, err := r.Read(expected); err != nil {
-			t.Fatalf("Random fill error: %v", err)
-		}
-		if !bytes.Equal(buf[:n], expected) {
-			for i := range n {
-				if buf[i] != expected[i] {
-					t.Fatalf("Data mismatch at byte %d: got %v, want %v", bytesReceived+int64(i), buf[i], expected[i])
-				}
-			}
-			t.Fatalf("Data mismatch at byte %d", bytesReceived)
-		}
-		bytesReceived += int64(n)
-		if bytesReceived-lastPrint >= 1<<28 { // print every 256MB
-			lastPrint = bytesReceived
-			t.Logf("Received %d%% (%d/%d bytes)", int(bytesReceived*100/N), bytesReceived, N)
-		}
+		return nil
 	}
+
+	read := func() error {
+		r := mrand.New(readerSrc)
+		lenRand := mrand.New(mrand.NewSource(seed + 2))
+		lastPrint := int64(0)
+		rcvbuf := make([]byte, 1<<20)
+		expbuf := make([]byte, 1<<20)
+		for bytesReceived < N {
+			length := lenRand.Intn(1<<20) + 1
+			if bytesReceived+int64(length) > N {
+				length = int(N - bytesReceived)
+			}
+			buf := rcvbuf[:length]
+			n, err := cli.Read(buf)
+			if n == 0 {
+				if err != nil {
+					return fmt.Errorf("read: %w", err)
+				}
+				return fmt.Errorf("read: %w", io.ErrNoProgress)
+			}
+			expected := expbuf[:n]
+			if _, err := r.Read(expected); err != nil {
+				return fmt.Errorf("random fill: %w", err)
+			}
+			if !bytes.Equal(buf[:n], expected) {
+				for i := range n {
+					if buf[i] != expected[i] {
+						return fmt.Errorf("data mismatch at byte %d: got %v, want %v", bytesReceived+int64(i), buf[i], expected[i])
+					}
+				}
+				return fmt.Errorf("data mismatch at byte %d", bytesReceived)
+			}
+			bytesReceived += int64(n)
+			if err != nil && !(err == io.EOF && bytesReceived == N) {
+				return fmt.Errorf("read: %w", err)
+			}
+			if bytesReceived-lastPrint >= 1<<28 {
+				lastPrint = bytesReceived
+				t.Logf("Received %d%% (%d/%d bytes)", int(bytesReceived*100/N), bytesReceived, N)
+			}
+		}
+		return nil
+	}
+	return runEchoWorkers(cli, write, read)
 }
 
 func TestSendVector(t *testing.T) {
@@ -820,10 +1022,18 @@ func TestSendVector(t *testing.T) {
 	}
 	defer cli.Close()
 	cli.SetWriteDelay(false)
-	randomEchoVectorTest(t, cli)
+	if err := randomEchoVectorTest(t, cli, 100*1024*1024); err != nil {
+		t.Fatal(err)
+	}
 }
 
-func randomEchoVectorTest(t *testing.T, cli *UDPSession) {
+type randomEchoVectorConn interface {
+	io.ReadWriteCloser
+	WriteBuffers([][]byte) (int, error)
+}
+
+func randomEchoVectorTest(t *testing.T, cli randomEchoVectorConn, N int64) error {
+	t.Helper()
 	seed := time.Now().UnixNano()
 	writerSrc := mrand.NewSource(seed)
 	readerSrc := mrand.NewSource(seed)
@@ -831,10 +1041,7 @@ func randomEchoVectorTest(t *testing.T, cli *UDPSession) {
 	bytesSent := int64(0)
 	bytesReceived := int64(0)
 
-	const N = 100 * 1024 * 1024
-
-	// Writer goroutine
-	go func() {
+	write := func() error {
 		r := mrand.New(writerSrc)
 		lenRand := mrand.New(mrand.NewSource(seed + 1))
 		lastPrint := 0
@@ -851,8 +1058,8 @@ func randomEchoVectorTest(t *testing.T, cli *UDPSession) {
 			}
 
 			length2 := lenRand.Intn(1<<20) + 1 // Random length between 1 and 1MB
-			if bytesSent+int64(length2) > N {
-				length2 = int(N - bytesSent)
+			if bytesSent+int64(length1)+int64(length2) > N {
+				length2 = int(N - bytesSent - int64(length1))
 			}
 
 			sndbuf2 := make([]byte, length2)
@@ -865,13 +1072,11 @@ func randomEchoVectorTest(t *testing.T, cli *UDPSession) {
 
 			n, err := cli.WriteBuffers(v)
 			if err != nil {
-				t.Errorf("Write error: %v", err)
-				return
+				return fmt.Errorf("write: %w", err)
 			}
 
 			if n != length1+length2 {
-				t.Errorf("Write length mismatch: got %v, want %v", n, length1+length2)
-				return
+				return fmt.Errorf("write: %w: got %d of %d bytes", io.ErrShortWrite, n, length1+length2)
 			}
 
 			bytesSent += int64(n)
@@ -880,33 +1085,183 @@ func randomEchoVectorTest(t *testing.T, cli *UDPSession) {
 				t.Logf("Sent %d%% (%d/%d bytes)", percent, bytesSent, N)
 			}
 		}
-	}()
+		return nil
+	}
 
-	// Reader goroutine
-	r := mrand.New(readerSrc)
-	lenRand := mrand.New(mrand.NewSource(seed + 2))
-	lastPrint := 0
-	for bytesReceived < N {
-		length := lenRand.Intn(1<<20) + 1 // Random length between 1 and 1MB
-		if bytesReceived+int64(length) > N {
-			length = int(N - bytesReceived)
-		}
-		rcvbuf := make([]byte, length)
-		n, err := cli.Read(rcvbuf)
-		if err != nil && err != io.EOF {
-			t.Fatalf("Read error: %v", err)
-		}
-		for i := range n {
-			expectedByte := byte(r.Int())
-			if rcvbuf[i] != expectedByte {
-				t.Fatalf("Data mismatch at byte %d: got %v, want %v", bytesReceived+int64(i), rcvbuf[i], expectedByte)
+	read := func() error {
+		r := mrand.New(readerSrc)
+		lenRand := mrand.New(mrand.NewSource(seed + 2))
+		lastPrint := 0
+		for bytesReceived < N {
+			length := lenRand.Intn(1<<20) + 1
+			if bytesReceived+int64(length) > N {
+				length = int(N - bytesReceived)
+			}
+			rcvbuf := make([]byte, length)
+			n, err := cli.Read(rcvbuf)
+			if n == 0 {
+				if err != nil {
+					return fmt.Errorf("read: %w", err)
+				}
+				return fmt.Errorf("read: %w", io.ErrNoProgress)
+			}
+			for i := range n {
+				expectedByte := byte(r.Int())
+				if rcvbuf[i] != expectedByte {
+					return fmt.Errorf("data mismatch at byte %d: got %v, want %v", bytesReceived+int64(i), rcvbuf[i], expectedByte)
+				}
+			}
+			bytesReceived += int64(n)
+			if err != nil && !(err == io.EOF && bytesReceived == N) {
+				return fmt.Errorf("read: %w", err)
+			}
+			if percent := int(bytesReceived * 100 / N); percent >= lastPrint+10 {
+				lastPrint = percent
+				t.Logf("Received %d%% (%d/%d bytes)", percent, bytesReceived, N)
 			}
 		}
-		bytesReceived += int64(n)
-		if percent := int(bytesReceived * 100 / N); percent >= lastPrint+10 {
-			lastPrint = percent
-			t.Logf("Received %d%% (%d/%d bytes)", percent, bytesReceived, N)
+		return nil
+	}
+	return runEchoWorkers(cli, write, read)
+}
+
+type failingRandomEchoConn struct {
+	readErr, writeErr error
+	closed            chan struct{}
+	once              sync.Once
+}
+
+func (c *failingRandomEchoConn) Read([]byte) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, io.ErrClosedPipe
+	default:
+	}
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+	<-c.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (c *failingRandomEchoConn) Write([]byte) (int, error) {
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	<-c.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (c *failingRandomEchoConn) WriteBuffers([][]byte) (int, error) {
+	return c.Write(nil)
+}
+
+func (c *failingRandomEchoConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func TestRandomEchoStopsOnIOError(t *testing.T) {
+	writeErr := errors.New("write failed")
+	for _, mode := range []struct {
+		name string
+		run  func(*testing.T, *failingRandomEchoConn) error
+	}{
+		{"stream", func(t *testing.T, c *failingRandomEchoConn) error { return randomEchoTest(t, c, 64) }},
+		{"vector", func(t *testing.T, c *failingRandomEchoConn) error { return randomEchoVectorTest(t, c, 64) }},
+	} {
+		for _, failure := range []struct {
+			name              string
+			readErr, writeErr error
+			want              error
+		}{
+			{name: "EOF", readErr: io.EOF, want: io.EOF},
+			{name: "write error", writeErr: writeErr, want: writeErr},
+		} {
+			t.Run(mode.name+"/"+failure.name, func(t *testing.T) {
+				c := &failingRandomEchoConn{readErr: failure.readErr, writeErr: failure.writeErr, closed: make(chan struct{})}
+				t.Cleanup(func() { c.Close() })
+				done := make(chan error, 1)
+				go func() { done <- mode.run(t, c) }()
+				select {
+				case err := <-done:
+					if !errors.Is(err, failure.want) {
+						t.Fatalf("got error %v, want %v", err, failure.want)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("echo workers did not stop after the I/O error")
+				}
+			})
 		}
+	}
+}
+
+type countingVectorEchoConn struct {
+	net.Conn
+	written, received, eofAt int
+}
+
+func (c *countingVectorEchoConn) Read(buffer []byte) (int, error) {
+	n, err := c.Conn.Read(buffer)
+	c.received += n
+	if err == nil && c.received == c.eofAt {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func (c *countingVectorEchoConn) WriteBuffers(buffers [][]byte) (int, error) {
+	total := 0
+	for _, buffer := range buffers {
+		if len(buffer) == 0 {
+			continue
+		}
+		n, err := c.Write(buffer)
+		total += n
+		c.written += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func TestRandomEchoCompleteWithEOF(t *testing.T) {
+	const size = 64
+	for _, mode := range []struct {
+		name   string
+		vector bool
+		run    func(*testing.T, *countingVectorEchoConn) error
+	}{
+		{name: "stream", run: func(t *testing.T, c *countingVectorEchoConn) error { return randomEchoTest(t, c, size) }},
+		{name: "vector", vector: true, run: func(t *testing.T, c *countingVectorEchoConn) error { return randomEchoVectorTest(t, c, size) }},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer server.Close()
+			defer client.Close()
+			if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			conn := &countingVectorEchoConn{Conn: client, eofAt: size}
+			echoDone := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(server, server)
+				echoDone <- err
+			}()
+			if err := mode.run(t, conn); err != nil {
+				t.Fatal(err)
+			}
+			if mode.vector && conn.written != size {
+				t.Fatalf("wrote %d bytes, want %d", conn.written, size)
+			}
+			if err := client.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-echoDone; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -1028,23 +1383,26 @@ func TestParallel1024CLIENT_64BMSG_64CNT(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(1024)
-	for range 1024 {
-		go parallel_client(&wg, port)
+	for i := range 1024 {
+		go func() {
+			defer wg.Done()
+			if err := parallelClient(port); err != nil {
+				t.Errorf("client %d: %v", i, err)
+			}
+		}()
 	}
 	wg.Wait()
 }
 
-func parallel_client(wg *sync.WaitGroup, port int) (err error) {
+func parallelClient(port int) error {
 	block, _ := NewSalsa20BlockCrypt(pass)
 	cli, err := dialEcho(port, block)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	defer cli.Close()
 
-	err = echo_tester(cli, 64, 64)
-	wg.Done()
-	return
+	return echo_tester(cli, 64, 64)
 }
 
 func BenchmarkEchoSpeed4K(b *testing.B) {
@@ -1170,11 +1528,6 @@ func TestListenerClose(t *testing.T) {
 	}
 
 	l.Close()
-	fakeaddr, _ := net.ResolveUDPAddr("udp6", "127.0.0.1:1111")
-	if l.closeSession(fakeaddr) {
-		t.Fail()
-		return
-	}
 }
 
 // A wrapper for net.PacketConn that remembers when Close has been called.
@@ -1442,11 +1795,11 @@ func TestSetMTU(t *testing.T) {
 	}
 	defer cli.Close()
 
-	// Session headerSize = cryptHeaderSize(20) + fecHeaderSizePlus2(8) = 28
+	// Session headerSize = cryptHeaderSize(20) + fecPacketHeaderSize(8) = 28
 	// UDPSession.SetMtu subtracts headerSize before calling kcp.SetMtu,
 	// so the minimum user-facing MTU that yields kcp mtu = IKCP_OVERHEAD+1 is:
 	//   IKCP_OVERHEAD + 1 + headerSize = 25 + 28 = 53
-	sessionOverhead := cryptHeaderSize + fecHeaderSizePlus2
+	sessionOverhead := cryptHeaderSize + fecPacketHeaderSize
 	minValidMTU := IKCP_OVERHEAD + sessionOverhead + 1
 
 	tests := []struct {
@@ -2147,7 +2500,9 @@ func TestGetOOBMaxSizeConcurrentSetMtu(t *testing.T) {
 
 func TestSetLoggerConcurrentWithKCPTrace(t *testing.T) {
 	sess := &UDPSession{kcp: NewKCP(1, nil)}
-	logger := logoutput_callback(func(string, ...any) {})
+	var calls atomic.Int32
+	logger := logoutput_callback(func(string, ...any) { calls.Add(1) })
+	sess.SetLogger(IKCP_LOG_ALL, logger)
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -2156,11 +2511,14 @@ func TestSetLoggerConcurrentWithKCPTrace(t *testing.T) {
 		}
 	})
 	for range 10000 {
-		sess.mu.Lock()
+		sess.mutex.Lock()
 		sess.kcp.debugLog(IKCP_LOG_INPUT, "test")
-		sess.mu.Unlock()
+		sess.mutex.Unlock()
 	}
 	wg.Wait()
+	if kcpTrace && calls.Load() == 0 {
+		t.Fatal("debug trace did not invoke the logger")
+	}
 }
 
 func TestSendOOB_Errors(t *testing.T) {
@@ -2189,5 +2547,481 @@ func TestSendOOB_Errors(t *testing.T) {
 	err = sess.SendOOB(make([]byte, sess.GetOOBMaxSize()+1))
 	if err == nil || err.Error() != "OOB payload too large" {
 		t.Errorf("expected 'OOB payload too large', got %v", err)
+	}
+}
+
+func newUpdaterTestSession(updateFn func()) *UDPSession {
+	return &UDPSession{
+		kcp:      NewKCP(1, func([]byte, int) {}),
+		shutdown: make(chan struct{}),
+		updateFn: updateFn,
+	}
+}
+
+func notifyUpdater(called chan<- struct{}) {
+	select {
+	case called <- struct{}{}:
+	default:
+	}
+}
+
+func updaterTestKCPPacket(payload []byte) []byte {
+	packet := make([]byte, IKCP_OVERHEAD+len(payload))
+	binary.LittleEndian.PutUint32(packet, 1)
+	packet[4] = IKCP_CMD_PUSH
+	binary.LittleEndian.PutUint16(packet[6:], uint16(IKCP_WND_RCV))
+	binary.LittleEndian.PutUint32(packet[8:], 1)
+	binary.LittleEndian.PutUint32(packet[20:], uint32(len(payload)))
+	copy(packet[IKCP_OVERHEAD:], payload)
+	return packet
+}
+
+func waitForUpdaterCall(t *testing.T, called <-chan struct{}) {
+	t.Helper()
+
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for updater callback")
+	}
+}
+
+func TestUDPSessionUpdateSuspendsWhenIdle(t *testing.T) {
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+	s.kcp.NoDelay(1, 10, 0, 0)
+
+	s.update()
+
+	if !s.updaterSuspended.Load() {
+		t.Fatal("idle session updater was not suspended")
+	}
+	select {
+	case <-called:
+		t.Fatal("idle session scheduled another update")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestUDPSessionUpdateDoesNotSuspendWithOutstandingData(t *testing.T) {
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+	s.kcp.NoDelay(1, 10, 0, 1)
+	if ret := s.kcp.Send([]byte("pending")); ret != 0 {
+		t.Fatalf("KCP Send returned %d", ret)
+	}
+
+	s.update()
+
+	if got := s.kcp.snd_buf.Len(); got != 1 {
+		t.Fatalf("in-flight send buffer has %d segments, want 1", got)
+	}
+	if s.updaterSuspended.Load() {
+		t.Fatal("session with outstanding data was suspended")
+	}
+	waitForUpdaterCall(t, called)
+}
+
+func TestUDPSessionUpdateDoesNotSuspendWithZeroRemoteWindow(t *testing.T) {
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+	s.kcp.NoDelay(1, 10, 0, 0)
+	s.kcp.rmt_wnd = 0
+
+	s.update()
+
+	if s.updaterSuspended.Load() {
+		t.Fatal("session with a zero remote window was suspended")
+	}
+	waitForUpdaterCall(t, called)
+}
+
+func TestUDPSessionUpdateFlushesPendingControlPacketsBeforeSuspending(t *testing.T) {
+	var outputs atomic.Int32
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+	s.kcp = NewKCP(1, func([]byte, int) { outputs.Add(1) })
+	s.kcp.NoDelay(1, 10, 0, 0)
+	s.kcp.acklist = append(s.kcp.acklist, ackItem{sn: 0})
+	s.kcp.probe = IKCP_ASK_TELL
+
+	s.update()
+
+	if len(s.kcp.acklist) != 0 {
+		t.Fatalf("pending ACKs remain after update: %d", len(s.kcp.acklist))
+	}
+	if s.kcp.probe != 0 {
+		t.Fatalf("pending probes remain after update: %d", s.kcp.probe)
+	}
+	if got := outputs.Load(); got == 0 {
+		t.Fatal("update did not flush pending ACK/probe packets")
+	}
+	if !s.updaterSuspended.Load() {
+		t.Fatal("session was not suspended after flushing pending control packets")
+	}
+	select {
+	case <-called:
+		t.Fatal("session scheduled another update after flushing pending control packets")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestUDPSessionResumeUpdateDoesNothingWhenRunning(t *testing.T) {
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+
+	s.resumeUpdate()
+
+	select {
+	case <-called:
+		t.Fatal("resume on a running updater scheduled an update")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestUDPSessionResumeUpdateConcurrent(t *testing.T) {
+	const callers = 64
+
+	called := make(chan struct{}, callers)
+	var calls atomic.Int32
+	s := newUpdaterTestSession(func() {
+		calls.Add(1)
+		notifyUpdater(called)
+	})
+	s.kcp.NoDelay(1, 10, 0, 0)
+	s.update()
+	if !s.updaterSuspended.Load() {
+		t.Fatal("updater was not suspended before concurrent resume calls")
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for range callers {
+		go func() {
+			defer wg.Done()
+			<-start
+			s.resumeUpdate()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	waitForUpdaterCall(t, called)
+	// All resume calls have returned. Allow any incorrectly scheduled duplicate tasks
+	// to run before checking the callback count.
+	select {
+	case <-called:
+		t.Fatal("concurrent resume calls scheduled more than one update")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("updater callback called %d times, want 1", got)
+	}
+	if s.updaterSuspended.Load() {
+		t.Fatal("updater remained suspended after a successful resume")
+	}
+}
+
+func TestUDPSessionUpdateAndWriteDoNotLoseWakeup(t *testing.T) {
+	const iterations = 128
+
+	for range iterations {
+		s := newUpdaterTestSession(func() {})
+		s.kcp.NoDelay(1, 10, 0, 1)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			s.update()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			if n, ok := s.writeBuffers([][]byte{[]byte("x")}); !ok || n != 1 {
+				t.Errorf("writeBuffers = (%d, %v), want (1, true)", n, ok)
+			}
+		}()
+		close(start)
+		wg.Wait()
+
+		if got := s.kcp.WaitSnd(); got != 1 {
+			t.Fatalf("WaitSnd() = %d, want 1", got)
+		}
+		if s.updaterSuspended.Load() {
+			t.Fatal("updater remained suspended with an outstanding write")
+		}
+	}
+}
+
+func TestUDPSessionResumeUpdateRestartsUpdateLoop(t *testing.T) {
+	updated := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() {})
+	s.kcp.NoDelay(1, 10, 0, 0)
+	s.updateFn = func() {
+		// Prevent a failed assertion from leaving a self-rescheduling test callback.
+		s.updateFn = func() {}
+		s.update()
+		notifyUpdater(updated)
+	}
+
+	s.update()
+	if !s.updaterSuspended.Load() {
+		t.Fatal("updater was not suspended before resume")
+	}
+
+	s.resumeUpdate()
+	waitForUpdaterCall(t, updated)
+
+	if !s.updaterSuspended.Load() {
+		t.Fatal("update loop did not suspend again after processing an idle session")
+	}
+}
+
+func TestUDPSessionReadResumesUpdaterOnlyWhenReadingFromKCP(t *testing.T) {
+	var calls atomic.Int32
+	called := make(chan struct{}, 1)
+	updateFn := func() {
+		calls.Add(1)
+		notifyUpdater(called)
+	}
+
+	// Reading bytes already buffered in s.input must not wake the updater.
+	buffered := newUpdaterTestSession(updateFn)
+	buffered.kcp.NoDelay(1, 10, 0, 0)
+	buffered.input.Reset([]byte("buffered"))
+	buffered.update()
+	if !buffered.updaterSuspended.Load() {
+		t.Fatal("buffered session updater was not suspended")
+	}
+	if n, ok := buffered.read(make([]byte, 4)); !ok || n != 4 {
+		t.Fatalf("read buffered input = (%d, %v), want (4, true)", n, ok)
+	}
+	if !buffered.updaterSuspended.Load() {
+		t.Fatal("reading buffered input unexpectedly woke the updater")
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("buffered read scheduled %d updater callbacks", got)
+	}
+
+	// A KCP Recv from a full receive queue can schedule IKCP_ASK_TELL.
+	fromKCP := newUpdaterTestSession(updateFn)
+	fromKCP.kcp.NoDelay(1, 10, 0, 0)
+	fromKCP.kcp.rcv_wnd = 1
+	fromKCP.kcp.rcv_queue.Push(segment{data: []byte("data")})
+	fromKCP.update()
+	if !fromKCP.updaterSuspended.Load() {
+		t.Fatal("KCP session updater was not suspended")
+	}
+	if n, ok := fromKCP.read(make([]byte, 4)); !ok || n != 4 {
+		t.Fatalf("read KCP data = (%d, %v), want (4, true)", n, ok)
+	}
+	if fromKCP.kcp.probe&IKCP_ASK_TELL == 0 {
+		t.Fatal("KCP Recv did not schedule the expected window-update probe")
+	}
+	if fromKCP.updaterSuspended.Load() {
+		t.Fatal("reading from KCP did not wake the suspended updater")
+	}
+	waitForUpdaterCall(t, called)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("updater callback called %d times, want 1", got)
+	}
+}
+
+func TestUDPSessionReadResumesUpdaterWithSmallBuffer(t *testing.T) {
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+	s.kcp.rcv_wnd = 1
+	s.kcp.rcv_queue.Push(segment{data: []byte("data")})
+	s.update()
+
+	if n, ok := s.read(make([]byte, 2)); !ok || n != 2 {
+		t.Fatalf("read = (%d, %v), want (2, true)", n, ok)
+	}
+	if s.kcp.probe&IKCP_ASK_TELL == 0 || s.updaterSuspended.Load() {
+		t.Fatal("reading from KCP did not schedule a window update and resume the updater")
+	}
+	waitForUpdaterCall(t, called)
+}
+
+func TestUDPSessionWriteResumesUpdater(t *testing.T) {
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+	s.kcp.NoDelay(1, 10, 0, 0)
+	s.update()
+	if !s.updaterSuspended.Load() {
+		t.Fatal("updater was not suspended before write")
+	}
+
+	n, ok := s.writeBuffers([][]byte{[]byte("write")})
+	if !ok || n != len("write") {
+		t.Fatalf("writeBuffers = (%d, %v), want (%d, true)", n, ok, len("write"))
+	}
+	if s.updaterSuspended.Load() {
+		t.Fatal("writeBuffers did not wake the suspended updater")
+	}
+	waitForUpdaterCall(t, called)
+}
+
+func TestUDPSessionKCPInputResumesUpdater(t *testing.T) {
+	payload := []byte("input")
+	packet := updaterTestKCPPacket(payload)
+
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+	s.kcp.NoDelay(1, 10, 0, 0)
+	s.update()
+	if !s.updaterSuspended.Load() {
+		t.Fatal("updater was not suspended before KCP input")
+	}
+
+	s.kcpInput(packet)
+
+	if got := len(s.kcp.acklist); got == 0 {
+		t.Fatal("KCP input did not queue an ACK")
+	}
+	if got := s.kcp.PeekSize(); got != len(payload) {
+		t.Fatalf("KCP receive queue size = %d, want %d", got, len(payload))
+	}
+	if s.updaterSuspended.Load() {
+		t.Fatal("kcpInput did not wake the suspended updater")
+	}
+	waitForUpdaterCall(t, called)
+}
+
+func TestUDPSessionFECInputResumesUpdater(t *testing.T) {
+	payload := []byte("fec input")
+	kcpPacket := updaterTestKCPPacket(payload)
+	packet := make([]byte, fecPacketHeaderSize+len(kcpPacket))
+	binary.LittleEndian.PutUint32(packet, 0) // FEC sequence ID
+	binary.LittleEndian.PutUint16(packet[4:], typeData)
+	binary.LittleEndian.PutUint16(packet[6:], uint16(2+len(kcpPacket)))
+	copy(packet[fecPacketHeaderSize:], kcpPacket)
+
+	called := make(chan struct{}, 1)
+	s := newUpdaterTestSession(func() { notifyUpdater(called) })
+	s.kcp.NoDelay(1, 10, 0, 0)
+	s.update()
+	if !s.updaterSuspended.Load() {
+		t.Fatal("updater was not suspended before FEC input")
+	}
+
+	s.kcpInput(packet)
+
+	if got := len(s.kcp.acklist); got == 0 {
+		t.Fatal("FEC KCP input did not queue an ACK")
+	}
+	if got := s.kcp.PeekSize(); got != len(payload) {
+		t.Fatalf("KCP receive queue size = %d, want %d", got, len(payload))
+	}
+	if s.updaterSuspended.Load() {
+		t.Fatal("FEC kcpInput did not wake the suspended updater")
+	}
+	waitForUpdaterCall(t, called)
+}
+
+func TestUDPSessionResetRTO(t *testing.T) {
+	s := newUpdaterTestSession(func() {})
+	s.kcp.NoDelay(1, 10, 0, 1)
+
+	// Keep one segment queued while three others are in flight.
+	const inFlight = 3
+	s.kcp.WndSize(inFlight, 0)
+
+	for i := 0; i < inFlight+1; i++ {
+		if ret := s.kcp.Send([]byte{byte(i)}); ret != 0 {
+			t.Fatalf("KCP Send returned %d for segment %d", ret, i)
+		}
+	}
+	s.kcp.flush(IKCP_FLUSH_FULL)
+
+	if got := s.kcp.snd_buf.Len(); got != inFlight {
+		t.Fatalf("send buffer contains %d segments, want %d", got, inFlight)
+	}
+	if got := s.kcp.snd_queue.Len(); got != 1 {
+		t.Fatalf("send queue contains %d segments, want 1", got)
+	}
+
+	// Save the queued segment state. ResetRTO must not modify it.
+	queued := s.kcp.snd_queue.At(0)
+	queuedRTO := queued.rto
+	queuedResendts := queued.resendts
+
+	const wantRTO = uint32(750)
+	s.kcp.rx_rto = wantRTO
+	futureResendts := currentMs() + IKCP_RTO_MAX
+	xmitBefore := make([]uint32, inFlight)
+
+	for i := 0; i < inFlight; i++ {
+		seg := s.kcp.snd_buf.At(i)
+		xmitBefore[i] = seg.xmit
+		seg.rto = wantRTO + uint32(i+1)*100
+		seg.resendts = futureResendts
+	}
+
+	before := currentMs()
+	s.ResetRTO()
+	after := currentMs()
+
+	// ResetRTO should update every in-flight segment without
+	// transmitting anything synchronously.
+	for i := 0; i < inFlight; i++ {
+		seg := s.kcp.snd_buf.At(i)
+
+		if seg.rto != wantRTO {
+			t.Errorf("segment %d RTO = %d, want %d", i, seg.rto, wantRTO)
+		}
+		if _itimediff(seg.resendts, before) < 0 ||
+			_itimediff(after, seg.resendts) < 0 {
+			t.Errorf("segment %d resend timestamp = %d, want a timestamp between %d and %d",
+				i, seg.resendts, before, after)
+		}
+		if seg.xmit != xmitBefore[i] {
+			t.Errorf("segment %d transmission count = %d after ResetRTO, want unchanged at %d",
+				i, seg.xmit, xmitBefore[i])
+		}
+	}
+
+	// ResetRTO must not modify segments still waiting in snd_queue.
+	if got := s.kcp.snd_queue.Len(); got != 1 {
+		t.Fatalf("send queue contains %d segments after ResetRTO, want 1", got)
+	}
+	queued = s.kcp.snd_queue.At(0)
+	if queued.rto != queuedRTO || queued.resendts != queuedResendts {
+		t.Errorf("queued segment state changed: RTO = %d, resendts = %d; want RTO = %d, resendts = %d",
+			queued.rto, queued.resendts, queuedRTO, queuedResendts)
+	}
+
+	// The next session update must retransmit every in-flight segment.
+	s.update()
+
+	for i := 0; i < inFlight; i++ {
+		if got, want := s.kcp.snd_buf.At(i).xmit, xmitBefore[i]+1; got != want {
+			t.Errorf("segment %d transmission count = %d, want %d", i, got, want)
+		}
+	}
+}
+
+func TestUDPSessionResetRTODoesNotWakeSuspendedUpdater(t *testing.T) {
+	s := newUpdaterTestSession(func() {})
+
+	// An idle session suspends its updater without scheduling another tick.
+	s.update()
+	if !s.updaterSuspended.Load() {
+		t.Fatal("idle session updater was not suspended")
+	}
+
+	if got := s.kcp.WaitSnd(); got != 0 {
+		t.Fatalf("idle session has %d outstanding segments, want 0", got)
+	}
+
+	// There are no in-flight segments whose retransmission timers need resetting.
+	s.ResetRTO()
+
+	if !s.updaterSuspended.Load() {
+		t.Fatal("ResetRTO unexpectedly woke the idle updater")
 	}
 }
