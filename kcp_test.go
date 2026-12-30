@@ -97,6 +97,16 @@ func TestLossyConn(t *testing.T) {
 			wantBurst: true,
 		},
 		{
+			name: "random loss and control by delay",
+			config: lossyconn.Config{
+				Delay:          10 * time.Millisecond,
+				RandomLossRate: 0.1,
+				Seed:           3,
+			},
+			nc:         KCP_NC_DELAY,
+			wantRandom: true,
+		},
+		{
 			name: "duplicate corrupt and reorder",
 			config: lossyconn.Config{
 				Delay:           5 * time.Millisecond,
